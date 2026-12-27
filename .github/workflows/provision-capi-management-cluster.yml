@@ -42,74 +42,37 @@ jobs:
           command -v clusterctl >/dev/null || { sudo curl -fsSLo /usr/local/bin/clusterctl "https://github.com/kubernetes-sigs/cluster-api/releases/download/${CAPI_VERSION}/clusterctl-linux-amd64"; sudo chmod +x /usr/local/bin/clusterctl; }
           echo "kubectl: $(kubectl version --client 2>/dev/null | head -1) | helm: $(helm version --short 2>/dev/null) | clusterctl: $(clusterctl version 2>&1 | head -1)"
 
-      - name: Ensure K3s
-        run: |
-          if systemctl is-active --quiet k3s 2>/dev/null; then
-            echo "K3s already running"
-          else
-            curl -fsSL https://get.k3s.io -o /tmp/k3s-install.sh
-            sudo INSTALL_K3S_EXEC="--write-kubeconfig-mode=644" sh /tmp/k3s-install.sh
-            sudo systemctl enable --now k3s
-          fi
-          for i in $(seq 1 30); do
-            kubectl get nodes --no-headers 2>/dev/null | grep -q Ready && { echo "K3s ready after ${i}s"; break; }
-            sleep 2
-          done
-          kubectl get nodes -o wide
-
       - name: Ensure Docker
         run: |
           command -v docker >/dev/null || { curl -fsSL https://get.docker.com | sudo sh; }
           docker version
 
+      - name: Reset K3s (nuke & pave — always start from a clean cluster)
+        run: |
+          # The self-hosted runner persists between runs, so leftovers from a failed
+          # run (Flux/ArgoCD/CAPI controllers, stale secrets, orphan capd Docker
+          # containers) would poison this one. Hard-reset the environment.
+          sudo /usr/local/bin/k3s-uninstall.sh 2>/dev/null || true
+          docker rm -f $(docker ps -aq --filter 'name=capd-docker-machine') 2>/dev/null || true
+          curl -fsSL https://get.k3s.io -o /tmp/k3s-install.sh
+          sudo INSTALL_K3S_EXEC="--write-kubeconfig-mode=644" sh /tmp/k3s-install.sh
+          sudo systemctl enable --now k3s
+          for i in $(seq 1 30); do
+            kubectl get nodes --no-headers 2>/dev/null | grep -q Ready && { echo "K3s ready after ${i} retries"; break; }
+            sleep 2
+          done
+          kubectl get nodes -o wide
+
       - name: Install CAPI (pinned versions)
         run: |
+          # Fresh cluster: if CAPI does not come up, the run cannot converge — fail loudly.
           clusterctl init --infrastructure docker \
             --core cluster-api:${CAPI_VERSION} \
             --bootstrap kubeadm:${CAPI_VERSION} \
-            --control-plane kubeadm:${CAPI_VERSION} 2>&1 || true
-          kubectl wait --for=condition=Available deployment/capi-controller-manager -n capi-system --timeout=5m 2>/dev/null || true
-          kubectl wait --for=condition=Available deployment/capd-controller-manager -n capd-system --timeout=5m 2>/dev/null || true
+            --control-plane kubeadm:${CAPI_VERSION}
+          kubectl wait --for=condition=Available deployment/capi-controller-manager -n capi-system --timeout=5m
+          kubectl wait --for=condition=Available deployment/capd-controller-manager -n capd-system --timeout=5m
           kubectl get pods -A | grep -E "capi|capd|NAME" || true
-
-      - name: Decommission Flux (controllers first, then CRs — no cascade pruning)
-        run: |
-          if kubectl get ns flux-system &>/dev/null; then
-            echo "Flux detected — decommissioning..."
-            # Stop the operator and FluxInstance first so controllers cannot be recreated
-            kubectl -n flux-system patch fluxinstance flux -p '{"metadata":{"finalizers":[]}}' --type=merge 2>/dev/null || true
-            kubectl -n flux-system delete fluxinstance flux --ignore-not-found 2>/dev/null || true
-            kubectl -n flux-system delete deploy flux-operator --ignore-not-found 2>/dev/null || true
-            kubectl -n flux-system delete deploy source-controller kustomize-controller helm-controller notification-controller --ignore-not-found 2>/dev/null || true
-            # Explicitly delete ALL Flux controllers — do NOT rely on FluxInstance
-            # deletion cascading (it didn't; controllers kept running as orphans).
-            # CRITICAL: while kustomize-controller/helm-controller live, deleting their
-            # Kustomizations/HelmReleases would cascade-prune everything they applied
-            # (incl. the CAPI child cluster). Wait until both are gone.
-            for i in $(seq 1 30); do
-              if kubectl -n flux-system get deploy kustomize-controller &>/dev/null || kubectl -n flux-system get deploy helm-controller &>/dev/null; then
-                sleep 5
-              else
-                echo "  kustomize-controller + helm-controller down after ~$((i*5))s"
-                break
-              fi
-            done
-            if kubectl -n flux-system get deploy kustomize-controller &>/dev/null || kubectl -n flux-system get deploy helm-controller &>/dev/null; then
-              echo "  FATAL: Flux controllers still running — aborting to protect the child cluster"
-              exit 1
-            fi
-            # Controllers dead → strip finalizers and purge CRs (inventory survives as orphans)
-            for res in kustomizations gitrepositories helmrepositories; do
-              kubectl -n flux-system get "$res" -o name 2>/dev/null | xargs -r -I{} kubectl -n flux-system patch {} -p '{"metadata":{"finalizers":[]}}' --type=merge 2>/dev/null || true
-              kubectl -n flux-system delete "$res" --all --ignore-not-found 2>/dev/null || true
-            done
-            kubectl -n projectsveltos get helmreleases -o name 2>/dev/null | xargs -r -I{} kubectl -n projectsveltos patch {} -p '{"metadata":{"finalizers":[]}}' --type=merge 2>/dev/null || true
-            kubectl -n projectsveltos delete helmrelease --all --ignore-not-found 2>/dev/null || true
-            kubectl delete ns flux-system --ignore-not-found 2>/dev/null || true
-            echo "Flux decommissioned — ArgoCD owns the stack from here"
-          else
-            echo "No Flux found — nothing to decommission"
-          fi
 
       - name: Install ArgoCD (Helm)
         run: |
@@ -200,3 +163,12 @@ jobs:
           echo "    2. Add clusters/management/apps/capi-<name>.yaml (+ <name>-apps.yaml)"
           echo "    3. Push to main — ArgoCD + CAPI auto-provisions"
           echo "=============================================="
+
+      - name: Teardown (post)
+        if: always()
+        run: |
+          # Leave the runner host alive, kill cluster residue: frees VPS RAM between
+          # runs and guarantees the next run's reset has less to clean.
+          docker rm -f $(docker ps -aq --filter 'name=capd-docker-machine') 2>/dev/null || true
+          sudo systemctl stop k3s 2>/dev/null || true
+          echo "Teardown complete — next run starts from a clean slate"
